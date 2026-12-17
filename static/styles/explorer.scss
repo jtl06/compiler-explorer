@@ -1918,6 +1918,55 @@ span.lib-info {
         color: var(--bs-warning, #c90);
     }
 
+    // The run's functions, a few at a time: the disassembly below is what the view is for.
+    .benchmark-perf-functions {
+        max-height: 13rem;
+        overflow-y: auto;
+        margin-bottom: 0.5rem;
+    }
+
+    .benchmark-perf-function-table {
+        color: inherit;
+        margin-bottom: 0;
+        --bs-table-bg: transparent;
+        --bs-table-color: inherit;
+
+        td,
+        th {
+            white-space: nowrap;
+        }
+
+        td:nth-child(-n + 2),
+        th:nth-child(-n + 2) {
+            text-align: right;
+            width: 1%;
+        }
+
+        // Takes the width that is left, and cuts a long C++ name short rather than widening the table.
+        td:last-child {
+            width: 100%;
+            max-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .btn-link {
+            padding: 0;
+            border: 0;
+            font-size: inherit;
+            vertical-align: baseline;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        // The function whose disassembly is shown below. Bootstrap's own row states set a text colour for a light page.
+        .benchmark-perf-function-shown td {
+            background-color: rgba(128, 128, 128, 0.2);
+            font-weight: 600;
+        }
+    }
+
     .benchmark-perf-editor {
         height: 60vh;
         min-height: 240px;

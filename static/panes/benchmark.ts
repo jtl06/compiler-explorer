@@ -28,6 +28,7 @@ import 'chart.js/auto';
 import $ from 'jquery';
 import * as monaco from 'monaco-editor';
 
+import {functionTableRows, parsePerfFunctions} from '../../shared/benchmark-perf-functions.js';
 import {
     ArchivedBenchmarks,
     BenchmarkRow,
@@ -68,6 +69,7 @@ import {
     CompilationResult,
 } from '../../types/compilation/compilation.interfaces.js';
 import {PerfEventOptionName, RuntimeToolType} from '../../types/execution/execution.interfaces.js';
+import type {PerfFunctionsBlock} from '../../types/execution/perf-functions.interfaces.js';
 import {Artifact, ArtifactType} from '../../types/tool.interfaces.js';
 import {getQuickBenchArchive, getQuickBenchPerf} from '../api/api.js';
 import type {StatusWording} from '../compiler-service.js';
@@ -197,6 +199,8 @@ export class Benchmark extends Executor {
     private perf?: ArchivedPerf;
     // perf's annotation of this pane's latest run, from hosts that record one.
     private livePerf?: PerfFunction[];
+    // Where that run's samples were taken, by function, libraries included.
+    private liveFunctions?: PerfFunctionsBlock;
     private perfFunction = 0;
     private perfEditor?: monaco.editor.IStandaloneCodeEditor;
     private perfDecorations?: monaco.editor.IEditorDecorationsCollection;
@@ -296,6 +300,10 @@ export class Benchmark extends Executor {
             this.loadArchivedPerfIfShown();
             this.redraw();
         });
+        this.resultsRoot.find('.benchmark-perf-functions').on('click', 'button[data-function]', e => {
+            this.perfFunction = Number($(e.currentTarget).attr('data-function'));
+            this.renderPerf();
+        });
         this.resultsRoot.find('.benchmark-perf-function').on('change', e => {
             this.perfFunction = Number($(e.target).val());
             this.renderPerf();
@@ -392,6 +400,8 @@ export class Benchmark extends Executor {
         const perfArtifact = exec?.artifacts?.find(a => a.type === ArtifactType.perfannotation);
         const livePerf = perfArtifact ? parsePerfAnnotation(Benchmark.decode(perfArtifact)) : [];
         this.livePerf = livePerf.length > 0 ? livePerf : undefined;
+        const functionsArtifact = exec?.artifacts?.find(a => a.type === ArtifactType.perffunctions);
+        this.liveFunctions = functionsArtifact ? parsePerfFunctions(Benchmark.decode(functionsArtifact)) : undefined;
         if (!this.showingArchive()) this.perfFunction = 0;
         this.cached = cached || !!exec?.retreivedFromCache;
         this.notice = exec ? resultsNotice(exec, !!artifact, this.parsed?.rows.length ?? 0) : undefined;
@@ -403,7 +413,7 @@ export class Benchmark extends Executor {
         if (++this.liveRuns > this.automaticRuns()) {
             if (this.showingArchive()) this.perfFunction = 0;
             this.resultSource = 'live';
-            if (!this.livePerf) this.view = 'chart';
+            if (!this.liveProfiled()) this.view = 'chart';
         }
         this.redraw();
     }
@@ -590,7 +600,12 @@ export class Benchmark extends Executor {
 
     // Each annotation is of its own run, so it's on offer only alongside that run's results.
     private perfOffered(): boolean {
-        return this.showingArchive() ? !!this.archive?.hasPerf : !!this.livePerf;
+        return this.showingArchive() ? !!this.archive?.hasPerf : this.liveProfiled();
+    }
+
+    // A run can have the table of its functions and no annotation, when all its time went into libraries.
+    private liveProfiled(): boolean {
+        return !!this.livePerf || !!this.liveFunctions;
     }
 
     private showingPerf(): boolean {
@@ -641,7 +656,7 @@ export class Benchmark extends Executor {
         // Offered whenever either run has an annotation, whichever results are shown, so the toolbar keeps its shape.
         const view = this.resultsRoot
             .find('.benchmark-view')
-            .toggleClass('d-none', !(this.archiveApplies() && this.archive?.hasPerf) && !this.livePerf);
+            .toggleClass('d-none', !(this.archiveApplies() && this.archive?.hasPerf) && !this.liveProfiled());
         view.find('button').each((_, button) => {
             const on = $(button).data('view') === (perf ? 'perf' : 'chart');
             $(button).toggleClass('active', on).attr('aria-pressed', String(on));
@@ -702,17 +717,20 @@ export class Benchmark extends Executor {
             functions = this.livePerf ?? [];
             // The host chooses the event, and perf samples task-clock rather than cycles on a machine without hardware
             // counters, so say which it was.
-            const event = functions[0]?.event;
+            const event = functions[0]?.event ?? this.liveFunctions?.event;
+            const sampled = event ? ` (perf sampled ${event}).` : '.';
             status =
-                'Sample percentages are of the samples taken in each function, from this run' +
-                (event ? ` (perf sampled ${event}).` : '.');
+                functions.length > 0
+                    ? `Sample percentages are of the samples taken in each function, from this run${sampled}`
+                    : `No disassembly for this run${sampled}`;
         }
         root.find('.benchmark-perf-status').text(status);
         const select = this.resultsRoot.find('.benchmark-perf-function').toggleClass('d-none', functions.length === 0);
         const editorRoot = root.find('.benchmark-perf-editor').toggleClass('d-none', functions.length === 0);
+        if (this.perfFunction >= functions.length) this.perfFunction = 0;
+        this.renderPerfFunctions(this.showingArchive() ? undefined : this.liveFunctions, functions);
         if (functions.length === 0) return;
 
-        if (this.perfFunction >= functions.length) this.perfFunction = 0;
         if (this.perfListed !== functions) {
             select.empty();
             select.append(functions.map((fn, i) => $('<option/>').val(String(i)).text(describePerfFunction(fn))));
@@ -754,6 +772,36 @@ export class Benchmark extends Executor {
         this.perfEditor.setValue(fn.lines.map(line => line.text).join('\n'));
         this.perfDecorations?.set(Benchmark.perfDecorations(fn));
         if (fn.hottest !== undefined) this.perfEditor.revealLineInCenter(fn.hottest + 1);
+    }
+
+    // The table of where the samples were taken. A function the annotation has is a button that shows its disassembly.
+    private renderPerfFunctions(block: PerfFunctionsBlock | undefined, annotated: PerfFunction[]): void {
+        const root = this.resultsRoot.find('.benchmark-perf-functions').toggleClass('d-none', !block);
+        const body = root.find('tbody').empty();
+        if (!block) return;
+        for (const row of functionTableRows(block, annotated)) {
+            // The name is cut short to fit, so the whole of it is in the tooltip.
+            const name = $('<td/>').attr('title', row.title);
+            if (row.annotated === undefined) {
+                name.text(row.label);
+            } else {
+                name.append(
+                    $('<button type="button" class="btn btn-link"/>')
+                        .attr('data-function', String(row.annotated))
+                        .text(row.label),
+                );
+            }
+            const tr = $('<tr/>').append(
+                $('<td/>').text(row.share),
+                $('<td/>').text(row.samples),
+                $('<td/>').text(row.where),
+                name,
+            );
+            if (row.annotated !== undefined && row.annotated === this.perfFunction) {
+                tr.addClass('benchmark-perf-function-shown');
+            }
+            body.append(tr);
+        }
     }
 
     private static perfDecorations(fn: PerfFunction): monaco.editor.IModelDeltaDecoration[] {

@@ -51,6 +51,7 @@ import {addGoogleBenchmarkResults, googleBenchmarkArgs} from '../runtime-tools/g
 import {HeaptrackWrapper} from '../runtime-tools/heaptrack-wrapper.js';
 import {addPerfAnnotation, getPerfSettings, perfSettingsForRun, recordWithPerf} from '../runtime-tools/perf.js';
 import {addPerfCounters, FlushWatcher} from '../runtime-tools/perf-counters.js';
+import {addPerfFunctions} from '../runtime-tools/perf-functions.js';
 import * as temp from '../temp.js';
 import * as utils from '../utils.js';
 import {ExecutablePackageCacheMiss, IExecutionEnvironment} from './execution-env.interfaces.js';
@@ -397,6 +398,7 @@ export class LocalExecutionEnvironment implements IExecutionEnvironment {
         if (perf) {
             await Promise.all([
                 addPerfAnnotation(processed, executable, homeDir, perf, annotateTimeoutMs),
+                addPerfFunctions(processed, executable, homeDir, perf, annotateTimeoutMs),
                 watcher ? addPerfCounters(processed, homeDir, perf, annotateTimeoutMs, watcher, args) : undefined,
             ]);
         }
