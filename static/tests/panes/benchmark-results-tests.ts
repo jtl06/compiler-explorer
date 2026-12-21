@@ -463,6 +463,9 @@ const FIXTURES: Record<string, object> = {
         ['BM_Pause', 950, 'timing-unclear'],
         ['BM_Copy', 320, [2240000000, 40000000, 1280000, 16000, 1600]],
     ]),
+    'lost-call': benchmarkJson([
+        ['BM_Copy', 320, [2240000000, 40000000, 1280000, 16000, 1600], {approximate: true, lostCall: true}],
+    ]),
     'range-family': benchmarkJson([
         ['BM_Chase/4096', 0.9, [3413333333, 284444, 0, 0, 0]],
         ['BM_Chase/32768', 1.1, [2792727273, 930909, 93091, 0, 186182]],
@@ -538,6 +541,13 @@ describe('Hardware counters in benchmark results', () => {
         expect(l1d.title).toContain('The counters were active for only 74% of that time, so this is approximate.');
         expect(cellsOf('mixed', 'BM_Copy')[1].text).toEqual('25');
         expect(cellsOf('mixed', 'BM_Copy')[1].title).not.toContain('approximate');
+    });
+
+    it('gives a missed timer call as the reason, where it is', () => {
+        const [instructions] = cellsOf('lost-call', 'BM_Copy');
+        expect(instructions.text).toMatch(/^~/);
+        expect(instructions.title).toContain('some set-up may be counted');
+        expect(instructions.title).not.toContain('were active for only');
     });
 
     it('gives n/a, with the reason, to a benchmark that has no counts', () => {

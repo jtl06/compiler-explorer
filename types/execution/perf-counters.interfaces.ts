@@ -40,6 +40,8 @@ export type BenchmarkCounts = {
     // Counted CPU time as a fraction of the wall time of the same slices: below 1 when the counters were multiplexed.
     activeFraction: number;
     approximate: boolean;
+    // It is approximate because a call of the timer was lost, so some of the benchmark's set-up may be counted.
+    lostCall?: boolean;
     // Event counts by counter id, over all of the benchmark's timed loops.
     counts: Record<string, number>;
 };

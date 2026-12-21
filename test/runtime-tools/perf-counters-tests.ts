@@ -38,11 +38,13 @@ import {
     FlushWatcher,
     finalCpuNsOf,
     getPerfCounters,
+    leastCpuNsOf,
     MAX_FLUSHES,
     PerfCounter,
     Progress,
     parsePerfScript,
     progressOf,
+    restoreLostCalls,
     runNamesOf,
     sliceSamples,
 } from '../../lib/runtime-tools/perf-counters.js';
@@ -301,6 +303,100 @@ describe('perf counter slices', () => {
     it('measures the wall time since the thread was last sampled', () => {
         const slices = sliceSamples(samplesOf([{}, {}, {}]));
         expect(slices.map(s => s.wallNs)).toEqual([undefined, 1000000, 1000000]);
+    });
+});
+
+describe('lost calls of the timer', () => {
+    // Three benchmarks with 30, 36 and 42 ms of timed code after a first run of 2 ms, and some set-up before each run.
+    const setUp: Slice[] = Array.from({length: 8}, () => ({instructions: 5}));
+    const each = [30, 36, 42].map(timed => [...setUp, ...benchmark(2), ...setUp, ...benchmark(timed)]);
+    const ends = each.map((_, i) => each.slice(0, i + 1).flat().length);
+    const names = {all: ['A', 'B', 'C'], failed: new Set<string>()};
+    const final = new Map(names.all.map((name, i) => [name, [30, 36, 42][i] * 1e6]));
+    const progress = progressAt([START_NS, ...ends.map(flushAfter)]);
+    const callsOf = (benchmark: number) => {
+        const from = ends[benchmark - 1] ?? 0;
+        return each[benchmark].flatMap((slice, i) => (slice.clock ? [from + i] : []));
+    };
+    const countsWithout = (lost: number[], finalCpuNs = final) => {
+        const slices = each.flat().map((slice, i) => (lost.includes(i) ? {...slice, clock: 0} : slice));
+        const restored = restoreLostCalls(sliceSamples(samplesOf(slices)), progress, names, finalCpuNs);
+        return attributeSlices(restored, progress, names, counters, finalCpuNs).benchmarks!;
+    };
+    const right = countsWithout([]);
+
+    it('changes nothing where none is lost', () => {
+        const slices = sliceSamples(samplesOf(each.flat()));
+        expect(restoreLostCalls(slices, progress, names, final)).toEqual(slices);
+        expect(right.A).toMatchObject({cpuNs: 32e6, approximate: false});
+        expect(right.B).toMatchObject({cpuNs: 38e6, approximate: false});
+        expect(right.C).toMatchObject({cpuNs: 44e6, approximate: false});
+    });
+
+    it('puts right the benchmark where one is lost, and those after it', () => {
+        const counts = countsWithout([callsOf(0)[0]]);
+        // Without the first run, whose start was not seen.
+        expect(counts.A).toMatchObject({cpuNs: 30e6, approximate: true});
+        expect(counts.B).toEqual(right.B);
+        expect(counts.C).toEqual(right.C);
+    });
+
+    it('says that the counts are approximate where set-up may be in them', () => {
+        // The start of A's last run, which can't be told from the set-up before it and the gap after the first run.
+        const counts = countsWithout([callsOf(0)[2]]);
+        expect(counts.A).toMatchObject({cpuNs: 40e6, approximate: true, lostCall: true});
+        expect(counts.B).toEqual(right.B);
+    });
+
+    it('puts right what follows a second one', () => {
+        const counts = countsWithout([callsOf(0)[0], callsOf(1)[0]]);
+        expect(counts.B).toMatchObject({cpuNs: 36e6, approximate: true});
+        expect(counts.C).toEqual(right.C);
+    });
+
+    it('does not take set-up for the timed code of a benchmark that waits', () => {
+        // 40 ms of set-up, then a loop that uses the CPU for 1% of its time.
+        const setUp: Slice[] = Array.from({length: 40}, () => ({}));
+        const waiting = [...setUp, ...benchmark(200, {cpuNs: 10000})];
+        const slices = sliceSamples(samplesOf(waiting));
+        const one = {all: ['A'], failed: new Set<string>()};
+        const after = progressAt([START_NS, flushAfter(waiting.length)]);
+        expect(restoreLostCalls(slices, after, one, new Map([['A', 50e6]]))).toEqual(slices);
+    });
+
+    it('knows the least CPU time from the arguments, where the results have only the aggregates', () => {
+        const aggregates = {
+            benchmarks: ['A', 'B/8', 'C/iterations:5', 'D/real_time', 'E/min_time:2.000', 'F/threads:2'].map(
+                run_name => ({
+                    name: `${run_name}_mean`,
+                    run_name,
+                    run_type: 'aggregate',
+                    aggregate_name: 'mean',
+                    repetitions: 5,
+                    iterations: 5,
+                }),
+            ),
+        };
+        const least = (...args: string[]) => Object.fromEntries(leastCpuNsOf(aggregates, args));
+        expect(finalCpuNsOf(aggregates).size).toBe(0);
+        expect(least('--benchmark_min_time=0.1')).toEqual({A: 0.5e9, 'B/8': 0.5e9});
+        expect(least('--benchmark_min_time=0.1', '--benchmark_min_time=0.2s')).toEqual({A: 1e9, 'B/8': 1e9});
+        expect(least()).toEqual({A: 2.5e9, 'B/8': 2.5e9});
+        expect(least('--benchmark_min_time=100x')).toEqual({});
+        expect(least('--benchmark_dry_run')).toEqual({});
+    });
+
+    it('goes by the running count where the CPU time is not known', () => {
+        expect(countsWithout([callsOf(0)[0]], new Map()).C).not.toEqual(right.C);
+    });
+
+    it('does not take set-up for the timed code of a benchmark that pauses its timer all the time', () => {
+        // Nearly all of the timed code is in slices where the timer stopped or started.
+        const pausing: Slice[] = Array.from({length: 30}, () => [{clock: 2}, {}]).flat();
+        const slices = sliceSamples(samplesOf(pausing));
+        const one = {all: ['A'], failed: new Set<string>()};
+        const after = progressAt([START_NS, flushAfter(pausing.length)]);
+        expect(restoreLostCalls(slices, after, one, new Map([['A', 25e6]]))).toEqual(slices);
     });
 });
 
@@ -645,7 +741,17 @@ describe('perf counter attribution', () => {
     it('says a benchmark is too short when none of its timed slices has a known wall time', () => {
         // A thread whose only sample is inside the timing loop.
         const only = attributeSlices(
-            [{timeNs: START_NS, startNs: START_NS, kind: 'timed', cpuNs: 30e6, wallNs: undefined, deltas: new Map()}],
+            [
+                {
+                    tid: '1',
+                    timeNs: START_NS,
+                    startNs: START_NS,
+                    kind: 'timed',
+                    cpuNs: 30e6,
+                    wallNs: undefined,
+                    deltas: new Map(),
+                },
+            ],
             [{timeNs: START_NS - MS, finished: 0}],
             {all: ['BM'], failed: new Set()},
             counters,

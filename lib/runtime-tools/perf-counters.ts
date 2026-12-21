@@ -282,6 +282,7 @@ export function parsePerfScript(text: string, counters: PerfCounter[]): CounterS
 }
 
 export type Slice = {
+    tid: string;
     timeNs: bigint;
     // When the slice began: the thread's previous sample, or for its first sample, the sample itself.
     startNs: bigint;
@@ -292,6 +293,8 @@ export type Slice = {
     // Time since the thread's previous sample, which a thread's first sample does not have.
     wallNs: number | undefined;
     deltas: Map<string, number>;
+    // Whether a timer call was lost in the slice's window, so that some of what is timed there may be set-up.
+    unsure?: boolean;
 };
 
 /**
@@ -314,6 +317,7 @@ export function sliceSamples(samples: CounterSample[]): Slice[] {
         const startNs = thread.lastTimeNs ?? sample.timeNs;
         thread.lastTimeNs = sample.timeNs;
         return {
+            tid: sample.tid,
             timeNs: sample.timeNs,
             startNs,
             kind,
@@ -332,6 +336,7 @@ type Window = {
     measuredCpuNs: number;
     measuredWallNs: number;
     counts: Record<string, number>;
+    unsure: boolean;
 };
 
 // The window's CPU time against that of the benchmark's final runs, which the window has too, along with the runs that
@@ -383,6 +388,7 @@ export function attributeSlices(
         measuredCpuNs: 0,
         measuredWallNs: 0,
         counts: {},
+        unsure: false,
     }));
     const byStart = [...slices].sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0));
     let windowIndex = 0;
@@ -395,6 +401,7 @@ export function attributeSlices(
             continue;
         }
         window.timed++;
+        window.unsure ||= slice.unsure ?? false;
         window.cpuNs += slice.cpuNs;
         if (slice.wallNs !== undefined) {
             window.measuredCpuNs += slice.cpuNs;
@@ -438,9 +445,79 @@ function countsOf(
     return {
         cpuNs: window.cpuNs,
         activeFraction,
-        approximate: activeFraction < MIN_ACTIVE_FRACTION,
+        approximate: window.unsure || activeFraction < MIN_ACTIVE_FRACTION,
+        ...(window.unsure && {lostCall: true}),
         counts: window.counts,
     };
+}
+
+/**
+ * Puts timed and idle slices right after a lost timer call. perf has a counter for each CPU, and a sample reads the one
+ * for the CPU the thread is on, so what a thread did on a CPU after its last sample there goes unseen when it moves to
+ * another. One unseen call of the timer makes the running count odd where it should be even, and so swaps timed and idle
+ * slices from there on, for all the benchmarks that follow.
+ *
+ * `cpuNs` has the CPU time that each benchmark must have at least, by Google Benchmark's results or its arguments. If one
+ * has far less timed than that, even with its boundary slices, and its idle slices would do, they are swapped back, and so are the thread's later ones, up to the next lost call.
+ * Where in the benchmark the call was lost isn't known, so some of its set-up may be taken for timed code, and its
+ * counts are approximate. Those of the benchmarks after it are not.
+ */
+export function restoreLostCalls(
+    slices: Slice[],
+    progress: Progress[],
+    runNames: RunNames,
+    cpuNs: ReadonlyMap<string, number>,
+): Slice[] {
+    const windows: Slice[][] = [...progress, undefined].map(() => []);
+    let windowIndex = 0;
+    for (const slice of [...slices].sort((a, b) => (a.startNs < b.startNs ? -1 : a.startNs > b.startNs ? 1 : 0))) {
+        while (windowIndex < progress.length && progress[windowIndex].timeNs < slice.startNs) windowIndex++;
+        windows[windowIndex].push(slice);
+    }
+    const swapped = new Set<string>();
+    const restored = new Map<Slice, Slice>();
+    for (const [i, window] of windows.entries()) {
+        const finished = i < progress.length ? progress[i].finished : runNames.all.length;
+        const names = runNames.all.slice(i === 0 ? 0 : progress[i - 1].finished, finished);
+        const owners = names.filter(name => !isNegligible(cpuNs.get(name)));
+        const leastNs = owners.length === 1 ? cpuNs.get(owners[0]) : undefined;
+        let lostIn: string | undefined;
+        if (leastNs !== undefined) {
+            let notIdleNs = 0;
+            const idleNs = new Map<string, number>();
+            for (const slice of window) {
+                if (kindOf(slice, swapped) === 'idle') {
+                    idleNs.set(slice.tid, (idleNs.get(slice.tid) ?? 0) + slice.cpuNs);
+                } else {
+                    // By the clock on the wall where that is longer: Google Benchmark also ends a run that takes little
+                    // CPU time because it waits, and then there is no call missing.
+                    notIdleNs += Math.max(slice.cpuNs, slice.wallNs ?? 0);
+                }
+            }
+            const [tid, mostNs] = [...idleNs].reduce((most, entry) => (entry[1] > most[1] ? entry : most), ['', 0]);
+            if (leastNs >= MIN_TIMED_NS && notIdleNs < leastNs * MIN_CPU_RATIO && mostNs >= leastNs * MIN_CPU_RATIO) {
+                if (!swapped.delete(tid)) swapped.add(tid);
+                lostIn = tid;
+            }
+        }
+        // Before the first call that was seen there is only set-up, or a first run that is too short to matter.
+        let called = false;
+        for (const slice of window) {
+            const kind = kindOf(slice, swapped);
+            if (slice.tid === lostIn) {
+                called ||= kind === 'boundary';
+                restored.set(slice, {...slice, kind: called ? kind : 'idle', unsure: true});
+            } else {
+                restored.set(slice, {...slice, kind});
+            }
+        }
+    }
+    return slices.map(slice => restored.get(slice)!);
+}
+
+function kindOf({tid, kind}: Slice, swapped: ReadonlySet<string>): Slice['kind'] {
+    if (kind === 'boundary' || !swapped.has(tid)) return kind;
+    return kind === 'timed' ? 'idle' : 'timed';
 }
 
 function isNegligible(finalNs: number | undefined): boolean {
@@ -551,6 +628,31 @@ export async function addPerfCounters(
     }
 }
 
+// The names of benchmarks that Google Benchmark doesn't run for a minimum of the main thread's CPU time, or for another
+// minimum than the program's arguments give.
+const OTHER_MINIMUM = /\/(?:iterations|min_time|threads):|\/(?:real_time|manual_time|process_time)(?:\/|$)/;
+
+/**
+ * The CPU time, in ns, that the repetitions of each benchmark took at least. Google Benchmark raises the iterations until
+ * a run takes the minimum time, and then repeats that. It is all there is to go by when only the aggregates are reported,
+ * as with the pane's own arguments, because those don't say how many iterations there were.
+ */
+export function leastCpuNsOf(benchmarkJson: {benchmarks?: unknown}, args: string[]): Map<string, number> {
+    const least = new Map<string, number>();
+    const flagValue = (flag: string) =>
+        args.findLast(arg => arg.startsWith(`--benchmark_${flag}=`))?.slice(`--benchmark_${flag}=`.length);
+    // In seconds, with or without the unit. With an x it is a number of iterations.
+    const minTime = /^(\d+(?:\.\d*)?|\.\d+)s?$/.exec(flagValue('min_time') ?? '0.5');
+    if (!minTime || args.some(arg => arg.startsWith('--benchmark_dry_run'))) return least;
+    for (const entry of resultEntries(benchmarkJson)) {
+        const name = entry.run_name ?? entry.name;
+        if (typeof name !== 'string' || isFailed(entry) || OTHER_MINIMUM.test(name)) continue;
+        const repetitions = Number.isInteger(entry.repetitions) ? Math.max(1, entry.repetitions) : 1;
+        least.set(name, Number(minTime[1]) * 1e9 * repetitions);
+    }
+    return least;
+}
+
 /**
  * Whether the program's arguments turn on Google Benchmark's random interleaving. The last of the flag's occurrences
  * wins, as it does for Google Benchmark, and the flag alone means true.
@@ -640,13 +742,14 @@ async function readBack(
         logger.warn('Could not read the output of perf script');
         return failed;
     }
-    const block = attributeSlices(
+    const finalCpuNs = finalCpuNsOf(benchmarkJson);
+    const slices = restoreLostCalls(
         sliceSamples(samples),
         progress,
         runNames,
-        perf.counters,
-        finalCpuNsOf(benchmarkJson),
+        new Map([...leastCpuNsOf(benchmarkJson, programArgs), ...finalCpuNs]),
     );
+    const block = attributeSlices(slices, progress, runNames, perf.counters, finalCpuNs);
     // Events that came late, which is what usually leaves the benchmarks unmatched here, might come in time on a rerun.
     return {block, rerunMayDiffer: block.unavailable === 'not-counted' || block.unavailable === 'unmatched'};
 }

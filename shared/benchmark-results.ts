@@ -61,7 +61,14 @@ export type BenchmarkRow = {
 export type HardwareCounter = {id: string; name: string; description: string};
 
 export type RowHardware =
-    | {kind: 'counts'; cpuNs: number; activeFraction: number; approximate: boolean; counts: Map<string, number>}
+    | {
+          kind: 'counts';
+          cpuNs: number;
+          activeFraction: number;
+          approximate: boolean;
+          lostCall: boolean;
+          counts: Map<string, number>;
+      }
     | {kind: 'unavailable'; reason: BenchmarkUnavailable};
 
 export type BenchmarkUnavailable = 'too-short' | 'timing-unclear';
@@ -336,7 +343,14 @@ function parseHardware(block: any, rows: BenchmarkRow[]): RunHardware | undefine
             const count = typeof entry.counts === 'object' ? asNumber(entry.counts?.[counter.id]) : undefined;
             if (count !== undefined) counts.set(counter.id, count);
         }
-        row.hardware = {kind: 'counts', cpuNs, activeFraction, approximate: entry.approximate === true, counts};
+        row.hardware = {
+            kind: 'counts',
+            cpuNs,
+            activeFraction,
+            approximate: entry.approximate === true,
+            lostCall: entry.lostCall === true,
+            counts,
+        };
     }
     return {counters};
 }
@@ -384,7 +398,9 @@ export function hardwareCell(row: BenchmarkRow, counter: HardwareCounter): Hardw
         sentences.push(`${formatNumber((count / instructions) * 1000)} per 1,000 instructions.`);
     }
     sentences.push(`Counted ${formatNumber(count)} over ${formatNs(hardware.cpuNs)} of timed runs.`);
-    if (hardware.approximate) {
+    if (hardware.lostCall) {
+        sentences.push('A call of the timer was missed, so some set-up may be counted, and this is approximate.');
+    } else if (hardware.approximate) {
         const percent = Math.round(hardware.activeFraction * 100);
         sentences.push(`The counters were active for only ${percent}% of that time, so this is approximate.`);
     }
